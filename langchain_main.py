@@ -1,67 +1,66 @@
+import os
 import chainlit as cl
-from langchain_community.llms import CTransformers
-from langchain_core.prompts import PromptTemplate
+from dotenv import load_dotenv
+from langchain_groq import ChatGroq
+from langchain.agents import create_tool_calling_agent, AgentExecutor
+from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
+from langchain_core.messages import HumanMessage, AIMessage
 
-llm = CTransformers(
-    model="TheBloke/Llama-2-7B-Chat-GGUF",
-    model_file="llama-2-7b-chat.Q2_K.gguf",
-    model_type="llama2",
-    max_new_tokens=100
+from tools.database_tool import query_employee_by_id
+
+load_dotenv()
+
+# Use Groq (free, fast, supports tool calling)
+llm = ChatGroq(
+    model="llama-3.3-70b-versatile",
+    temperature=0,
+    api_key=os.getenv("GROQ_API_KEY"),
 )
 
-prompt_template = """
-### System:
-You are an AI assistant that gives helpful answers. You answer the questions in a short and concise way.
-When you don't know the answer, you don't hallucinate. Just say, you don't know the answer.
+# Define the tools the agent can use
+tools = [query_employee_by_id]
 
-### Conversation History:
-{history}
+# Create a prompt template for the agent
+prompt = ChatPromptTemplate.from_messages([
+    ("system", """You are a helpful AI assistant. You answer questions in a short and concise way.
+When you don't know the answer, say so - don't make things up.
+When asked about employee information, ALWAYS use the query_employee_by_id tool to get accurate data."""),
+    MessagesPlaceholder(variable_name="chat_history"),
+    ("human", "{input}"),
+    MessagesPlaceholder(variable_name="agent_scratchpad"),
+])
 
-### User:
-{instruction}
+# Create the agent with tools
+agent = create_tool_calling_agent(llm, tools, prompt)
+agent_executor = AgentExecutor(agent=agent, tools=tools, verbose=True)
 
-### Response:
-"""
-
-prompt = PromptTemplate(
-    template=prompt_template,
-    input_variables=["instruction", "history"]
-)
-
-# LCEL chain
-chain = prompt | llm
-
-# Store for session histories as list of tuples: (user_msg, ai_msg)
-session_store: dict[str, list[tuple[str, str]]] = {}
+# Store for session chat histories
+session_store: dict[str, list] = {}
 
 
-def get_history_text(session_id: str) -> str:
-    """Format conversation history as readable text for the prompt."""
-    if session_id not in session_store or not session_store[session_id]:
-        return "(No previous conversation)"
-
-    history_lines = []
-    for user_msg, ai_msg in session_store[session_id]:
-        history_lines.append(f"User: {user_msg}")
-        history_lines.append(f"Assistant: {ai_msg}")
-    return "\n".join(history_lines)
+def get_chat_history(session_id: str) -> list:
+    """Get chat history as LangChain message objects."""
+    if session_id not in session_store:
+        session_store[session_id] = []
+    return session_store[session_id]
 
 
 def add_to_history(session_id: str, user_msg: str, ai_msg: str):
     """Add a conversation turn to history."""
     if session_id not in session_store:
         session_store[session_id] = []
-    session_store[session_id].append((user_msg, ai_msg))
-    # Keep only last 10 turns to avoid context overflow
-    if len(session_store[session_id]) > 10:
-        session_store[session_id] = session_store[session_id][-10:]
+    session_store[session_id].append(HumanMessage(content=user_msg))
+    session_store[session_id].append(AIMessage(content=ai_msg))
+    # Keep only last 20 messages (10 turns)
+    if len(session_store[session_id]) > 20:
+        session_store[session_id] = session_store[session_id][-20:]
 
 
 @cl.on_chat_start
 async def on_chat_start():
     """Initialize a new chat session."""
     cl.user_session.set("session_id", cl.context.session.id)
-    await cl.Message(content="Hello! I'm your AI assistant. How can I help you today?").send()
+    await cl.Message(content="Hello! I'm your AI assistant. I can help you look up employee information. How can I help you today?").send()
 
 
 @cl.on_message
@@ -80,16 +79,15 @@ async def on_message(message: cl.Message):
     msg = cl.Message(content="")
     await msg.send()
 
-    # Get formatted history text
-    history_text = get_history_text(session_id)
+    # Get chat history
+    chat_history = get_chat_history(session_id)
 
-    # Invoke the chain with history
-    response = await cl.make_async(chain.invoke)(
-        {"instruction": message.content, "history": history_text}
+    # Invoke the agent with tools
+    result = await cl.make_async(agent_executor.invoke)(
+        {"input": message.content, "chat_history": chat_history}
     )
 
-    # Clean up response (remove extra whitespace)
-    response = response.strip()
+    response = result["output"]
 
     # Save this turn to history
     add_to_history(session_id, message.content, response)
